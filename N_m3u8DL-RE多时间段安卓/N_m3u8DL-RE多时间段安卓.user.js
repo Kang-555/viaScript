@@ -1,12 +1,14 @@
 // ==UserScript==
 // @name         N_m3u8DL-RE多时间段安卓
 // @namespace    http://tampermonkey.net/
-// @version      3.1
+// @version      1.0
 // @description  多时间段批量安卓下载，配合termux文件
 // @match        *://*/*
 // @grant        GM_setClipboard
 // @grant        GM_registerMenuCommand
 // @grant        GM_webRequest
+// @grant        GM_setValue
+// @grant        GM_getValue
 // @run-at       document-start
 // ==/UserScript==
 
@@ -48,6 +50,8 @@
         timeSep: _tag + '-ts',
         fileRow: _tag + '-fr',
         fileInput: _tag + '-fi',
+        cfgRow: _tag + '-cfr',
+        cfgInput: _tag + '-cfi',
         warn: _tag + '-wn',
         summary: _tag + '-sm',
         sumLink: _tag + '-sln',
@@ -184,7 +188,7 @@
         try {
             GM_webRequest([
                 { selector: '*://*/*m3u8*', action: { redirect: { from: '(.*)', to: '$1' } } },
-                { selector: '*://*/*mp4*',   action: { redirect: { from: '(.*)', to: '$1' } } },
+                { selector: '*://*/*mp4*', action: { redirect: { from: '(.*)', to: '$1' } } },
             ], function (info, message, details) {
                 if (details && details.url) {
                     const type = detectType(details.url, '');
@@ -240,8 +244,56 @@
 
     const UA_ANDROID = 'Mozilla/5.0 (Linux; Android 14; Pixel 8) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/129.0.0.0 Mobile Safari/537.36';
 
+    const DEFAULT_DL_PATH = '~/test/N_m3u8DL-RE';
+    const DL_PATH_KEY = 'n_m3u8dl_path';
+
+    function getDlPath() {
+        try {
+            let v = typeof GM_getValue === 'function' ? GM_getValue(DL_PATH_KEY, '') : '';
+            if (!v) {
+                try { v = localStorage.getItem(DL_PATH_KEY) || ''; } catch (e) { }
+            }
+            return String(v || '').trim() || DEFAULT_DL_PATH;
+        } catch (e) {
+            return DEFAULT_DL_PATH;
+        }
+    }
+
+    function setDlPath(val) {
+        const v = String(val || '').trim() || DEFAULT_DL_PATH;
+        try {
+            if (typeof GM_setValue === 'function') GM_setValue(DL_PATH_KEY, v);
+            else localStorage.setItem(DL_PATH_KEY, v);
+        } catch (e) { }
+        return v;
+    }
+
+    const DEFAULT_YTDLP_PATH = '~/yt-dlp';
+    const YTDLP_PATH_KEY = 'yt_dlp_path';
+
+    function getYtDlpPath() {
+        try {
+            let v = typeof GM_getValue === 'function' ? GM_getValue(YTDLP_PATH_KEY, '') : '';
+            if (!v) {
+                try { v = localStorage.getItem(YTDLP_PATH_KEY) || ''; } catch (e) { }
+            }
+            return String(v || '').trim() || DEFAULT_YTDLP_PATH;
+        } catch (e) {
+            return DEFAULT_YTDLP_PATH;
+        }
+    }
+
+    function setYtDlpPath(val) {
+        const v = String(val || '').trim() || DEFAULT_YTDLP_PATH;
+        try {
+            if (typeof GM_setValue === 'function') GM_setValue(YTDLP_PATH_KEY, v);
+            else localStorage.setItem(YTDLP_PATH_KEY, v);
+        } catch (e) { }
+        return v;
+    }
+
     function safeName(s) {
-        return String(s || 'clip').replace(/[\\/:*?"<>|]/g, '_');
+        return String(s || 'clip').replace(/\s+/g, '').replace(/[\\/:*?"<>|]/g, '_');
     }
 
     function escapeHtml(s) {
@@ -260,32 +312,46 @@
         const type = item ? item.type : 'm3u8';
         const ref = state.referer || location.href;
         const baseName = safeName(state.fileName || 'clip');
-        const dirPath = '/sdcard/Download/' + baseName;
 
-        // MP4：无时间拆分，整段下载
+        // MP4：yt-dlp 按时间段下载，每段一条命令
         if (type === 'mp4') {
-            const parts = [
-                'curl -L "' + state.selectedUrl + '"',
-                '-H "User-Agent: ' + UA_ANDROID + '"',
-                '-H "Referer: ' + ref + '"',
-                '--connect-timeout 15', '--retry 3', '--retry-delay 2',
-                '-o "' + dirPath + '/' + baseName + '.mp4"',
-            ];
-            return 'mkdir -p "' + dirPath + '"\n' + parts.join(' ');
+            const lines = ['mkdir -p ~/storage/downloads/' + baseName];
+            const segs = state.segments.slice();
+            if (segs.length === 0) segs.push({ start: '', end: '' });
+            segs.forEach(function (seg, i) {
+                const outName = baseName + String(i + 1).padStart(2, '0');
+                const parts = [
+                    getYtDlpPath() + ' "' + state.selectedUrl + '"',
+                    '--add-headers "User-Agent: ' + UA_ANDROID + '"',
+                    '--add-headers "Referer: ' + ref + '"',
+                    '--no-playlist',
+                    '--merge-output-format mp4',
+                ];
+                const s = toHMS(seg.start);
+                const e = toHMS(seg.end);
+                if (seg.start && seg.end && s && e) parts.push('--download-sections "*' + s + '-' + e + '"');
+                parts.push('-o ~/storage/downloads/' + baseName + '/' + outName + '.%(ext)s');
+                lines.push('# ===== 第' + (i + 1) + '段 =====');
+                lines.push(parts.join(' '));
+                lines.push('');
+            });
+            return lines.join('\n');
         }
 
         // M3U8/MPD：按时间段拆分，每段一条命令
-        const lines = ['mkdir -p "' + dirPath + '"'];
+        const lines = ['mkdir -p ~/storage/downloads/' + baseName];
         const segs = state.segments.slice();
         if (segs.length === 0) segs.push({ start: '', end: '' });
         segs.forEach(function (seg, i) {
             const base = [
-                '~/test/N_m3u8DL-RE "' + state.selectedUrl + '"',
+                getDlPath() + ' "' + state.selectedUrl + '"',
                 '-H "User-Agent: ' + UA_ANDROID + '"',
                 '-H "Referer: ' + ref + '"',
                 '--thread-count 8', '--download-retry-count 5',
-                '--log-level info', '--auto-select',
-                '--save-dir "' + dirPath + '"',
+                '--log-level WARN', '--auto-select',
+                '--binary-merge', '--check-segments-count false',
+                '--tmp-dir ~/storage/downloads/' + baseName + '/.tmp',
+                '--save-dir ~/storage/downloads/' + baseName,
             ];
             const s = toHMS(seg.start);
             const e = toHMS(seg.end);
@@ -389,6 +455,9 @@
     .${C.fileRow}{padding:4px 8px 8px;}
     .${C.fileInput}{width:100%;padding:6px;background:#0f3460;color:#fff;border:1px solid rgba(255,255,255,0.15);border-radius:3px;font-size:12px;outline:none;box-sizing:border-box;resize:none;min-height:30px;max-height:80px;overflow-y:auto;line-height:1.4;white-space:pre-wrap;word-break:break-all;}
     .${C.fileInput}:focus{border-color:#4caf50;}
+    .${C.cfgRow}{padding:4px 8px 8px;}
+    .${C.cfgInput}{width:100%;box-sizing:border-box;padding:6px;background:#0f3460;color:#fff;border:1px solid rgba(255,255,255,0.15);border-radius:3px;font-size:11px;font-family:monospace;outline:none;}
+    .${C.cfgInput}:focus{border-color:#4caf50;}
     .${C.warn}{text-align:center;padding:16px;color:#ff9800;font-size:11px;}
     .${C.summary}{padding:6px 8px;font-size:11px;border-bottom:1px solid rgba(255,255,255,0.06);line-height:1.7;}
     .${C.summary} .${C.sumLink}{color:#4caf50;font-weight:bold;}
@@ -471,6 +540,14 @@
                 GM_registerMenuCommand('显示/隐藏视频嗅探面板', () => {
                     rootEl.classList.toggle(C.hidden);
                     restoreBtnEl.classList.toggle(C.restoreShow);
+                });
+                GM_registerMenuCommand('设置 N_m3u8DL-RE 命令行路径', () => {
+                    const v = prompt('N_m3u8DL-RE 可执行文件路径：', getDlPath());
+                    if (v !== null) {
+                        setDlPath(v);
+                        showToast('已保存: ' + getDlPath());
+                        if (state.currentTab === 2) renderTab3();
+                    }
                 });
             } catch (e) { }
         }
@@ -557,7 +634,7 @@
         const url = item.url;
         const type = item.type;
         const rawName = (url.split('/').pop().split('?')[0]) || 'clip';
-        const name = escapeHtml(rawName);
+        const name = escapeHtml(rawName.replace(/\s+/g, ''));
         const isSel = state.selectedUrl && state.selectedUrl.split('?')[0] === url.split('?')[0];
         const li = document.createElement('li');
         li.className = C.item + (isSel ? ' ' + C.itemSel : '');
@@ -647,20 +724,16 @@
         }
         const type = getSelectedType();
         const typeLabel = type === 'mp4' ? 'MP4' : 'M3U8';
-        const urlName = escapeHtml((state.selectedUrl.split('/').pop().split('?')[0]) || state.selectedUrl);
-        const isM3U8 = type !== 'mp4';
-        if (isM3U8 && state.segments.length === 0) state.segments = [{ start: '', end: '' }];
+        const urlName = escapeHtml((state.selectedUrl.split('/').pop().split('?')[0] || state.selectedUrl).replace(/\s+/g, ''));
+        if (state.segments.length === 0) state.segments = [{ start: '', end: '' }];
 
-        let timeBlock = '';
-        if (isM3U8) {
-            timeBlock = `
+        const timeBlock = `
                 <div class="${C.secTitle}"><span class="${C.secTxt}">── 时间段列表 ──</span><span class="${C.secHint}">HHMMSS 6位·整行留空=整段</span></div>
                 <div id="seg-list"></div>
                 <div class="${C.timeRow}">
                     <button class="${C.btn}" id="add-seg" type="button">➕ 添加时间段</button>
                 </div>
             `;
-        }
 
         contentEl.innerHTML = `
             <div class="${C.picked}">📌 [${typeLabel}] ${urlName}</div>
@@ -671,7 +744,7 @@
             </div>
         `;
 
-        if (isM3U8) renderSegmentList();
+        renderSegmentList();
 
         const fn = contentEl.querySelector('#file-name');
         fn.addEventListener('input', () => {
@@ -736,11 +809,15 @@
             return;
         }
         const type = getSelectedType();
-        const typeLabel = type === 'mp4' ? 'MP4 (curl)' : 'M3U8 (N_m3u8DL-RE)';
-        const urlName = escapeHtml((state.selectedUrl.split('/').pop().split('?')[0]) || state.selectedUrl);
         const isM3U8 = type !== 'mp4';
+        const typeLabel = isM3U8 ? 'M3U8 (N_m3u8DL-RE)' : 'MP4 (yt-dlp)';
+        const urlName = escapeHtml((state.selectedUrl.split('/').pop().split('?')[0] || state.selectedUrl).replace(/\s+/g, ''));
         const n = state.segments.length;
-        const timeLine = isM3U8 ? `<div class="${C.sumLine}">⏱ 时间段: ${n || 1} 段</div>` : '';
+        const timeLine = `<div class="${C.sumLine}">⏱ 时间段: ${n || 1} 段</div>`;
+        const pathId = isM3U8 ? 'dl-path' : 'ytdlp-path';
+        const pathLabel = isM3U8 ? 'N_m3u8DL-RE 路径' : 'yt-dlp 路径';
+        const pathHint = isM3U8 ? 'Termux 可执行文件路径' : 'Termux 可执行文件路径，如 ~/yt-dlp';
+        const pathVal = isM3U8 ? getDlPath() : getYtDlpPath();
         const fresh = buildCommand();
         const cmdCount = fresh.split('\n').filter(l => l.trim()).length;
 
@@ -751,6 +828,10 @@
                 ${timeLine}
                 <div class="${C.sumLine}">🧵 命令条数: ${cmdCount}</div>
                 <div class="${C.sumLine}">📄 文件名: ${escapeHtml(state.fileName || '(未命名)')}</div>
+            </div>
+            <div class="${C.secTitle}"><span class="${C.secTxt}">── ${pathLabel} ──</span><span class="${C.secHint}">${pathHint}</span></div>
+            <div class="${C.cfgRow}">
+                <input class="${C.cfgInput}" id="${pathId}" value="${escapeHtml(pathVal)}" spellcheck="false">
             </div>
             <div class="${C.prevTitle}">▶ 命令预览（可编辑）</div>
             <textarea class="${C.cmdBox}"></textarea>
@@ -765,6 +846,16 @@
         else { tb.value = fresh; state.customCommand = null; state.lastBuilt = fresh; }
 
         tb.addEventListener('input', () => { state.customCommand = tb.value; });
+
+        const pathInput = contentEl.querySelector('#' + pathId);
+        if (pathInput) pathInput.addEventListener('input', () => {
+            if (isM3U8) setDlPath(pathInput.value);
+            else setYtDlpPath(pathInput.value);
+            const fresh = buildCommand();
+            state.customCommand = null;
+            state.lastBuilt = fresh;
+            tb.value = fresh;
+        });
 
         contentEl.querySelector('#copy-btn').addEventListener('click', () => {
             const txt = state.customCommand || fresh;

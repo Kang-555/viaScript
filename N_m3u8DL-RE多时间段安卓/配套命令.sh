@@ -1,15 +1,15 @@
 cat > c <<'EOF'
 #!/data/data/com.termux/files/usr/bin/bash
-DOWNLOAD_DIR="/sdcard/Download"
-SUCCESS_DIR="/sdcard/Download/exec_success"
-FAIL_DIR="/sdcard/Download/exec_fail"
+DOWNLOAD_DIR="$HOME/storage/downloads"
+SUCCESS_DIR="$HOME/storage/downloads/exec_success"
+FAIL_DIR="$HOME/storage/downloads/exec_fail"
 
 mkdir -p "$SUCCESS_DIR" "$FAIL_DIR"
 
 IDX=0
 
 while true; do
-    FILE=$(find "$DOWNLOAD_DIR" -maxdepth 1 -name '*.txt' -print -quit)
+    FILE=$(find -L "$DOWNLOAD_DIR" -maxdepth 1 -name '*.txt' -print -quit)
     if [[ -z "$FILE" ]]; then
         echo "✅无待处理txt，退出"
         break
@@ -23,8 +23,15 @@ while true; do
     fi
 
     echo -e "\n=====执行 $FILE ====="
+    # 识别下载工具名（用于日志标签）
+    TOOL_NAME=$(grep -oE 'N_m3u8DL-RE|yt-dlp|curl' "$FILE" | head -1)
+    # 优先 m3u8DL-RE 的 --save-dir，回退 yt-dlp 的 -o 提取父目录
     VIDEO_DIR=$(grep -oE -- '--save-dir ("[^"]*"|[^ ]+)' "$FILE" | head -1 | sed -E 's/^--save-dir[[:space:]]+"?//; s/"$//')
-    [[ -z "$VIDEO_DIR" ]] && VIDEO_DIR="/sdcard/Download/videos"
+    if [[ -z "$VIDEO_DIR" ]]; then
+        VIDEO_DIR=$(grep -oE -- '(^|[[:space:]])-o[[:space:]]+"?[^ ]+"?' "$FILE" | head -1 | sed -E 's/^.*-o[[:space:]]+"?//; s/"$//' | xargs dirname)
+    fi
+    [[ -z "$VIDEO_DIR" ]] && VIDEO_DIR="$HOME/storage/downloads/videos"
+    VIDEO_DIR="${VIDEO_DIR/#\~/$HOME}"
     mkdir -p "$VIDEO_DIR"
     TMP_OUTPUT=$(mktemp)
     BEFORE_LIST=$(mktemp)
@@ -50,7 +57,7 @@ while true; do
     ls "$VIDEO_DIR"/*.mp4 "$VIDEO_DIR"/*.mkv "$VIDEO_DIR"/*.ts 2>/dev/null | sort > "$AFTER_LIST"
     NEW_FILES=$(comm -13 "$BEFORE_LIST" "$AFTER_LIST")
     NEW_COUNT=$(grep -c . <<<"$NEW_FILES")
-    EXPECTED=$(grep -cE 'N_m3u8DL-RE|curl ' "$FILE" 2>/dev/null)
+    EXPECTED=$(grep -cE 'N_m3u8DL-RE|yt-dlp|curl ' "$FILE" 2>/dev/null)
 
     if [[ "$NEW_COUNT" -ge "$EXPECTED" && "$EXPECTED" -gt 0 ]]; then
         IDX=$((IDX + 1))
@@ -77,16 +84,21 @@ while true; do
             echo "预期产出: $EXPECTED 个 | 实际产出: $NEW_COUNT 个"
             echo "本次新增文件:"
             echo "$NEW_FILES"
-            echo "N_m3u8DL-RE 输出末尾:"
+            echo "${TOOL_NAME:-下载器} 输出末尾:"
             tail -n 50 "$TMP_OUTPUT"
         } > "$LOG"
         echo "❌执行未完成：预期 $EXPECTED 个，实际 $NEW_COUNT 个，详情见 $LOG"
     fi
     rm -f "$BEFORE_LIST" "$AFTER_LIST"
-
     rm -f "$TMP_OUTPUT"
-    rm -f "$FILE"
-    echo "🗑️已删除 $FILE"
+
+    if [[ "$NEW_COUNT" -ge "$EXPECTED" && "$EXPECTED" -gt 0 ]]; then
+        rm -f "$FILE"
+        echo "🗑️已删除成功 $FILE"
+    else
+        mv -f "$FILE" "$FAIL_DIR/"
+        echo "📁失败脚本已移至 $FAIL_DIR/$(basename "$FILE")"
+    fi
 
     echo -n "继续? [Y=继续 / 10秒自动继续 / 其他键=结束]: "
     read -t 10 RESPONSE
