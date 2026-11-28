@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         链接净化｜新标签打开+去中转直达+去广告+自由复制
 // @namespace    http://tampermonkey.net/
-// @version      3.0
+// @version      4.0
 // @description  去除外链中转跳转直达原链接、链接新标签打开、视频播放器区域广告多层拦截（/pop /ad-skip 透明遮罩 onclick）、隐藏网页广告、清理追踪参数、解除文本复制限制（全能版）
 // @author       You
 // @match        *://*/*
@@ -9,7 +9,7 @@
 // @run-at       document-start
 // ==/UserScript==
 
-(function() {
+(function () {
     'use strict';
 
     // ============================================================
@@ -61,6 +61,28 @@
         ::selection { background: #00bfff !important; }
     `);
 
+    // —— 选中文字工具条（搜索 / 翻译 / 复制） ——
+    GM_addStyle(`
+        #ns-sel-bar {
+            position: fixed; z-index: 2147483647; display: none;
+            align-items: center; gap: 2px; box-sizing: border-box;
+            background: rgba(28, 28, 32, .96); border: 1px solid rgba(255,255,255,.18);
+            border-radius: 8px; padding: 4px;
+            box-shadow: 0 4px 16px rgba(0,0,0,.35);
+            font: 12px/1.4 -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, "PingFang SC", "Microsoft YaHei", sans-serif;
+            user-select: none; -webkit-user-select: none;
+        }
+        #ns-sel-bar button {
+            appearance: none; border: 0; background: transparent; color: #eee;
+            border-radius: 6px; padding: 6px 10px; cursor: pointer; font: inherit; white-space: nowrap;
+        }
+        #ns-sel-bar button:active { background: rgba(255,255,255,.15); }
+        #ns-sel-bar .ns-sep { width: 1px; height: 14px; background: rgba(255,255,255,.2); }
+        /* 兜底：隐藏已知的网页自定义选择工具条（类名随站点，按需扩充） */
+        #selection-toolbar,#selection-menu,
+        [class*="selection-popup"]{ display:none !important; }
+    `);
+
     // ============================================================
     // 2. 链接净化：中转规则 + 追踪参数
     // ============================================================
@@ -80,10 +102,10 @@
     ];
 
     const trackParams = [
-        "utm_source","utm_medium","utm_campaign","utm_term","utm_content",
-        "fbclid","gclid","msclkid","dclid","wbraid",
-        "spm","scm","upp_content_id","tracker","trackid",
-        "ref","referer","source","medium","campaign"
+        "utm_source", "utm_medium", "utm_campaign", "utm_term", "utm_content",
+        "fbclid", "gclid", "msclkid", "dclid", "wbraid",
+        "spm", "scm", "upp_content_id", "tracker", "trackid",
+        "ref", "referer", "source", "medium", "campaign"
     ];
 
     function cleanLinkUrl(rawUrl) {
@@ -110,14 +132,14 @@
                 if (urlObj.searchParams.has(p)) { urlObj.searchParams.delete(p); paramsRemoved = true; }
             });
             if (paramsRemoved) { url = urlObj.toString(); isCleaned = true; }
-        } catch (e) {}
+        } catch (e) { }
 
         return isCleaned ? url : rawUrl;
     }
 
     function debounce(func, delay) {
         let timer = null;
-        return function(...args) {
+        return function (...args) {
             if (timer) clearTimeout(timer);
             timer = setTimeout(() => { func.apply(this, args); }, delay);
         };
@@ -132,7 +154,7 @@
             const url = new URL(href);
             const cur = window.location;
             if (url.origin === cur.origin && url.pathname === cur.pathname && url.search === cur.search) return true;
-        } catch (e) {}
+        } catch (e) { }
         return false;
     }
 
@@ -140,10 +162,10 @@
     // 3. 视频播放器区域检测 + 广告识别（多信号判定）
     // ============================================================
     const VIDEO_PLAYER_SELECTOR = [
-        'video','.video-player','.player','.video-container',
-        '#player','.video-wrap','.play-area','iframe[src*="player"]',
-        '[class*="video-player"]','[class*="player-container"]','[class*="video-player-box"]',
-        '[id*="player"]','[id*="video-player"]'
+        'video', '.video-player', '.player', '.video-container',
+        '#player', '.video-wrap', '.play-area', 'iframe[src*="player"]',
+        '[class*="video-player"]', '[class*="player-container"]', '[class*="video-player-box"]',
+        '[id*="player"]', '[id*="video-player"]'
     ].join(',');
 
     // 强广告路径（单独出现即可判广告）
@@ -340,8 +362,8 @@
     // ============================================================
     function blockCopyLimitEvents() {
         // 捕获阶段阻止页面禁止事件向下传播 —— 不自己 stop 这些事件，只停止禁止者
-        document.addEventListener('selectstart', function(e) { e.stopPropagation(); }, true);
-        document.addEventListener('mousedown', function(e) {
+        document.addEventListener('selectstart', function (e) { e.stopPropagation(); }, true);
+        document.addEventListener('mousedown', function (e) {
             // 只在用户真正开始选文本时停止传播，不影响 button/video 点击
             if (e.button === 0) e.stopPropagation();
         }, true);
@@ -356,10 +378,10 @@
     function interceptDynamicLinks() {
         // —— 合并两处 window.open 赋值为单次（修复原脚本重复赋值 bug） ——
         const originalOpen = window.open;
-        window.open = function(url, name, specs) {
+        window.open = function (url, name, specs) {
             const isAdPopup = (
                 (specs && (specs.includes('width=') || specs.includes('height=')) &&
-                 specs.includes('toolbar=no') && specs.includes('menubar=no')) ||
+                    specs.includes('toolbar=no') && specs.includes('menubar=no')) ||
                 (url && (
                     /ad|popup|modal|dialog|promo|offer|coupon/i.test(url)
                     || /doubleclick|googlesyndication/i.test(url)
@@ -382,7 +404,7 @@
         const originalSetTimeout = window.setTimeout;
         const originalSetInterval = window.setInterval;
 
-        window.setTimeout = function(func, delay, ...args) {
+        window.setTimeout = function (func, delay, ...args) {
             if (typeof func === 'string') {
                 if (/location\.href\s*=|location\.assign\s*\(|location\.replace\s*\(|window\.open\s*\(|alert\s*\(|confirm\s*\(|popup/i.test(func)
                     && /ad|pop|promo|offer/i.test(func)) {
@@ -400,7 +422,7 @@
             return originalSetTimeout.call(this, func, delay, ...args);
         };
 
-        window.setInterval = function(func, delay, ...args) {
+        window.setInterval = function (func, delay, ...args) {
             if (typeof func === 'string'
                 && (/location\.href\s*=|window\.open\s*\(|popup/i.test(func))
                 && /ad|pop|promo/i.test(func)) {
@@ -418,7 +440,141 @@
     }
 
     // ============================================================
-    // 8. 执行策略（分层触发 + 观察者 + 多时机兜底）
+    // 8. 选中文字工具条：Google 搜索 / 翻译 / 复制
+    //    桌面：捕获阶段拦截 selectionchange/mouseup/keyup，
+    //         让页面脚本收不到"选区变化"事件，从而不弹它自己的选择工具条。
+    //    移动端：系统原生选择菜单无法屏蔽（系统层绘制），
+    //         工具条改为显示在选区下方，与原生菜单错位共存。
+    // ============================================================
+    const SEL_BAR_ID = 'ns-sel-bar';
+    let selBar = null;
+    let selText = '';
+
+    function getSelectedText() {
+        const sel = window.getSelection();
+        if (!sel || sel.isCollapsed) return '';
+        const text = (sel.toString() || '').trim().replace(/\s+/g, ' ');
+        return (text && text.length <= 200) ? text : '';
+    }
+
+    function hideSelectBar() {
+        if (selBar) selBar.style.display = 'none';
+        selText = '';
+    }
+
+    function copyText(text) {
+        const fallback = () => {
+            try {
+                const ta = document.createElement('textarea');
+                ta.value = text;
+                ta.style.position = 'fixed'; ta.style.left = '-9999px'; ta.style.top = '0';
+                ta.style.opacity = '0';
+                document.body.appendChild(ta);
+                ta.focus(); ta.select();
+                document.execCommand('copy');
+                ta.remove();
+            } catch (e2) { }
+        };
+        if (navigator.clipboard && navigator.clipboard.writeText && window.isSecureContext) {
+            navigator.clipboard.writeText(text).then(() => { }, fallback);
+        } else {
+            fallback();
+        }
+    }
+
+    function buildSelectBar() {
+        if (selBar) return selBar;
+        const bar = document.createElement('div');
+        bar.id = SEL_BAR_ID;
+        bar.innerHTML =
+            '<button data-act="search">搜索</button><span class="ns-sep"></span>' +
+            '<button data-act="translate">翻译</button><span class="ns-sep"></span>' +
+            '<button data-act="copy">复制</button>';
+        // 工具条自身的事件不透传，避免触发脚本里的链接/广告处理
+        bar.addEventListener('mousedown', e => e.stopPropagation());
+        bar.addEventListener('mouseup', e => e.stopPropagation());
+        bar.addEventListener('touchend', e => e.stopPropagation());
+        bar.addEventListener('click', e => {
+            const btn = e.target.closest('button[data-act]');
+            if (!btn) return;
+            e.preventDefault(); e.stopPropagation();
+            const text = selText;
+            hideSelectBar();
+            if (!text) return;
+            if (btn.dataset.act === 'search') {
+                window.open('https://www.google.com/search?q=' + encodeURIComponent(text), '_blank');
+            } else if (btn.dataset.act === 'translate') {
+                window.open('https://translate.google.com/?sl=auto&tl=zh-CN&text=' + encodeURIComponent(text), '_blank');
+            } else if (btn.dataset.act === 'copy') {
+                copyText(text);
+            }
+        });
+        (document.body || document.documentElement).appendChild(bar);
+        selBar = bar;
+        return bar;
+    }
+
+    function isTouchDevice() {
+        return typeof window.ontouchstart !== 'undefined' || navigator.maxTouchPoints > 0;
+    }
+
+    function showSelectBar() {
+        const text = getSelectedText();
+        if (!text) return;
+        const sel = window.getSelection();
+        if (!sel || sel.rangeCount === 0) return;
+        const rect = sel.getRangeAt(0).getBoundingClientRect();
+        if (rect.width === 0 && rect.height === 0) return;
+        const bar = buildSelectBar();
+        selText = text;
+        bar.style.display = 'flex';
+        const bw = bar.offsetWidth;
+        const bh = bar.offsetHeight;
+        const left = Math.min(Math.max(rect.left + rect.width / 2 - bw / 2, 8), Math.max(8, innerWidth - bw - 8));
+        let top;
+        if (isTouchDevice()) {
+            // 移动端：放选区下方，避开屏幕上方/选区处的系统原生菜单
+            top = rect.bottom + 6;
+        } else {
+            top = (rect.top - bh - 6 >= 0) ? rect.top - bh - 6 : rect.bottom + 6;
+        }
+        if (top + bh > innerHeight - 8) top = Math.max(8, rect.top - bh - 6);
+        bar.style.left = left + 'px';
+        bar.style.top = top + 'px';
+    }
+
+    function setupSelectBar() {
+        buildSelectBar();
+        const inBar = e => e.target && e.target.closest && e.target.closest('#' + SEL_BAR_ID);
+
+        // 桌面：捕获阶段拦截，页面脚本失去"选区变化"时机 → 不弹它自己的工具条
+        document.addEventListener('selectionchange', e => {
+            if (getSelectedText()) e.stopImmediatePropagation();
+        }, true);
+        document.addEventListener('mouseup', e => {
+            if (inBar(e)) return;
+            const text = getSelectedText();
+            if (text) { e.stopImmediatePropagation(); showSelectBar(); }
+            else hideSelectBar();
+        }, true);
+        document.addEventListener('keyup', e => {
+            if (getSelectedText()) e.stopImmediatePropagation();
+        }, true);
+        // 移动端补 touchend：选中手柄拖动后立即在选区下方出我们的工具条（不拦截系统菜单）
+        document.addEventListener('touchend', e => {
+            if (inBar(e)) return;
+            if (getSelectedText()) showSelectBar();
+        }, true);
+
+        // 隐藏时机：点击/触摸工具条以外、滚动、Esc
+        document.addEventListener('mousedown', e => { if (!inBar(e)) hideSelectBar(); }, true);
+        document.addEventListener('touchstart', e => { if (!inBar(e)) hideSelectBar(); }, true);
+        window.addEventListener('scroll', hideSelectBar, true);
+        document.addEventListener('keydown', e => { if (e.key === 'Escape') hideSelectBar(); }, true);
+    }
+
+    // ============================================================
+    // 9. 执行策略（分层触发 + 观察者 + 多时机兜底）
     // ============================================================
     const debouncedProcessLinks = debounce(processLinks, 300);
     const observer = new MutationObserver(mutations => {
@@ -450,6 +606,7 @@
         interceptDynamicLinks();
         setupEventDelegation();
         blockCopyLimitEvents();
+        setupSelectBar();
     });
 
     // 时机4：load（资源全部加载完）

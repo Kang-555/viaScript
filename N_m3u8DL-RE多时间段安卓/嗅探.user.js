@@ -1,8 +1,8 @@
 // ==UserScript==
-// @name         N_m3u8DL-RE多时间段PC端
+// @name         链接嗅探器
 // @namespace    http://tampermonkey.net/
-// @version      3.0
-// @description  多时间段批量PC下载，N_m3u8DL-RE配合配套bat，导出逐行命令txt
+// @version      1.2
+// @description  深度嗅探 m3u8/mp4 直链；跨 iframe 汇总 + Shadow DOM 面板 + 多时间段裁剪，一键复制 N_m3u8DL-RE / yt-dlp 命令
 // @match        *://*/*
 // @grant        GM_setClipboard
 // @grant        GM_registerMenuCommand
@@ -18,7 +18,11 @@
     const isIOS = /iPhone|iPad|iPod/i.test(navigator.userAgent);
 
     const _tag = 'm' + Math.random().toString(36).slice(2, 8);
-    const _MSG_KEY = '__' + _tag;
+    // 跨 frame 协议必须是固定常量：随机值会导致每个 realm 各自一份、互不匹配
+    const MSG_TAG = '__link_sniffer_frame_v1';
+    const IS_TOP = (function () { try { return window.self === window.top; } catch (e) { return true; } })();
+    // allow-scripts：只补脚本权限（默认）；strip：整删（cat-catch 原版）；off：不处理
+    const IFRAME_SANDBOX_MODE = 'allow-scripts';
     const CSS_CLASSES = {
         root: _tag + '-root',
         hidden: _tag + '-hid',
@@ -50,6 +54,8 @@
         timeSep: _tag + '-ts',
         fileRow: _tag + '-fr',
         fileInput: _tag + '-fi',
+        cfgRow: _tag + '-cfr',
+        cfgInput: _tag + '-cfi',
         warn: _tag + '-wn',
         summary: _tag + '-sm',
         sumLink: _tag + '-sln',
@@ -61,25 +67,24 @@
         restoreShow: _tag + '-rb-s',
     };
 
-    // —— PC 端可配置常量 ——
-    const DEFAULT_WORK_DIR = 'C:\\Users\\sjopfops\\Downloads';
-    const EXE = 'N_m3u8DL-RE.exe';
-    const UA_PC = 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/129.0.0.0 Safari/537.36';
-    const M3U8_REGEX = /\.m3u8($|\?)|application\/.*mpegurl/i;
-    const MP4_REGEX = /\.mp4(\?|$)/i;
+    // URL 后缀允许 ? # / 结尾；content-type 单独判定，不再混进 URL 正则
+    const M3U8_URL_REGEX = /\.m3u8($|[?#/])/i;
+    const MP4_URL_REGEX = /\.mp4($|[?#/])/i;
+    const M3U8_CT_REGEX = /mpegurl/i;
+    const MP4_CT_REGEX = /video\/mp4/i;
 
     const state = {
-        sniffedUrls: [],
-        sniffedSet: new Set(),
+        sniffedUrls: [],       // [{ url, type, key, href }]
         selectedUrl: null,
         segments: [],
         fileName: '',
-        workDir: GM_getValue('m3u8_workdir', DEFAULT_WORK_DIR),
         currentTab: 0,
         referer: '',
         visitedRes: new Set(),
         customCommand: null,
         lastBuilt: '',
+        listDirty: false,      // 列表条目 URL 被更新过，切回 Tab0 需重绘
+        frames: new Set(),     // 已上报的 iframe 页面 URL
     };
 
     let _initialized = false;
@@ -88,13 +93,17 @@
     // ========== 类型识别 ==========
 
     function detectType(url, contentType) {
-        if (MP4_REGEX.test(url)) return 'mp4';
-        if (M3U8_REGEX.test(url)) return 'm3u8';
+        if (MP4_URL_REGEX.test(url)) return 'mp4';
+        if (M3U8_URL_REGEX.test(url)) return 'm3u8';
         if (contentType) {
-            if (/video\/mp4/i.test(contentType)) return 'mp4';
-            if (/mpegurl/i.test(contentType)) return 'm3u8';   // 原代码这里重复了两次同正则，合并
+            if (MP4_CT_REGEX.test(contentType)) return 'mp4';
+            if (M3U8_CT_REGEX.test(contentType)) return 'm3u8';
         }
         return null;
+    }
+
+    function titleName() {
+        return safeName(String(document.title || '').trim() || 'clip');
     }
 
     // ========== 嗅探 ==========
@@ -140,7 +149,7 @@
             };
         }
 
-        // 3. PerformanceObserver + 回退
+        // 3. PerformanceObserver（一次性扫描 + list.getEntries 增量，比每次全量 getEntriesByType 高效）
         if (window.performance && typeof PerformanceObserver !== 'undefined') {
             try {
                 performance.getEntriesByType('resource').forEach(entry => {
@@ -162,9 +171,12 @@
             } catch (e) { }
         }
 
-        // 4. DOM 遍历 + MutationObserver（加 debounce 避免高频变动卡顿）
-        const scanDOMNow = () => {
-            document.querySelectorAll('video, source').forEach(el => {
+        // 4. DOM 遍历 + MutationObserver（加 debounce 避免 SPA 高频变动卡顿）
+        //    递归扫描同源 iframe 内的 video/source（跨域 iframe 的 contentDocument 为 null 自动跳过）
+        const scanMediaInDoc = (doc, scannedDocs) => {
+            if (!doc || !doc.querySelectorAll || scannedDocs.has(doc)) return;
+            scannedDocs.add(doc);
+            doc.querySelectorAll('video, source').forEach(el => {
                 let src = el.getAttribute('src') || el.currentSrc || '';
                 if (!src || src.startsWith('blob:')) return;
                 let type = detectType(src, '');
@@ -175,7 +187,15 @@
                     if (type) handleVideoFound(src, type);
                 }
             });
+            try {
+                doc.querySelectorAll('iframe').forEach(iframe => {
+                    let idoc = null;
+                    try { idoc = iframe.contentDocument; } catch (e) { }
+                    if (idoc) scanMediaInDoc(idoc, scannedDocs);
+                });
+            } catch (e) { }
         };
+        const scanDOMNow = () => scanMediaInDoc(document, new Set());
         let scanTimer = null;
         const scanDOM = () => {
             if (scanTimer) clearTimeout(scanTimer);
@@ -187,20 +207,25 @@
             mo.observe(document.body, { childList: true, subtree: true, attributes: true, attributeFilter: ['src'] });
         }
 
-        // 5. GM_webRequest（4 条 selector 合并为 2 条通配，原重复了 2 次 m3u8 和 2 次 mp4）
+        // 5. GM_webRequest：自重定向只为拿到 details.url（TM 标准做法）
+        //    回调加 URL 校验 + try/catch，避免宿主传入异常对象时影响其它钩子
         try {
-            GM_webRequest([
-                { selector: '*://*/*m3u8*', action: { redirect: { from: '(.*)', to: '$1' } } },
-                { selector: '*://*/*mp4*',   action: { redirect: { from: '(.*)', to: '$1' } } },
-            ], function (info, message, details) {
-                if (details && details.url) {
-                    const type = detectType(details.url, '');
-                    if (type) handleVideoFound(details.url, type);
-                }
-            });
+            if (typeof GM_webRequest === 'function') {
+                GM_webRequest([
+                    { selector: '*://*/*.m3u8*', action: { redirect: { from: '(.*)', to: '$1' } } },
+                    { selector: '*://*/*.mp4*', action: { redirect: { from: '(.*)', to: '$1' } } },
+                ], function (info, message, details) {
+                    try {
+                        const u = details && details.url;
+                        if (typeof u !== 'string' || !/^https?:/i.test(u)) return;
+                        const t = detectType(u, '');
+                        if (t) handleVideoFound(u, t, location.href);
+                    } catch (e) { }
+                });
+            }
         } catch (e) { }
 
-        // 6. history pushState/replaceState hook（合并成一个 try-catch）
+        // 6. history pushState/replaceState hook（原两个 wrapHistory 调用重复，合并成 forEach 一次）
         try {
             ['pushState', 'replaceState'].forEach(type => {
                 const orig = history[type];
@@ -214,39 +239,192 @@
             });
         } catch (e) { }
 
-        // 7. postMessage（iframe → top 转发）
-        window.addEventListener('message', (ev) => {
-            if (ev.data && typeof ev.data === 'string') {
-                const type = detectType(ev.data, '');
-                if (type) handleVideoFound(ev.data, type);
+        // 7. postMessage 统一在 hookPostMessage() 注册（run 里调用，所有 frame 都监听）
+    }
+
+    /**
+     * 跨 frame 协议：
+     *   子 frame  addMedia → { __mc: MSG_TAG, report: true, url, referer, frame } → top
+     *   顶层      收到 report 后写入自己的 state（统一去重 + 统一 UI）
+     *   站内      纯字符串 / 普通 object 里的 URL 仍按普通嗅探处理
+     */
+    function hookPostMessage() {
+        window.addEventListener('message', function (ev) {
+            const d = ev.data;
+            if (!d) return;
+            if (typeof d === 'string') {
+                const t = detectType(d, '');
+                if (t) handleVideoFound(d, t, location.href);
+                return;
+            }
+            if (typeof d !== 'object') return;
+            if (d.__mc === undefined) {
+                // 普通 object：站内通信里夹带的 URL
+                if (typeof d.url === 'string') {
+                    const t = detectType(d.url, '');
+                    if (t) handleVideoFound(d.url, t, location.href);
+                }
+                return;
+            }
+            if (d.__mc !== MSG_TAG) return;   // 其它脚本的协议消息，忽略而非当 URL 处理
+            if (IS_TOP) {
+                if (ev.source === window || !d.report) return;
+                if (d.frame) state.frames.add(String(d.frame));
+                if (typeof d.url !== 'string' || !/^https?:/i.test(d.url)) return;
+                const t = detectType(d.url, '');
+                if (t) handleVideoFound(d.url, t, d.referer || d.frame || '');
+            } else if (d.reset) {
+                state.visitedRes.clear();
             }
         }, true);
     }
 
+    /**
+     * 处理 iframe：删除 sandbox 属性
+     * 否则沙箱 iframe 内无法注入嗅探脚本，也拿不到 contentDocument（对应 cat-catch issues #576 方案）
+     */
+    function setupIframeProcessing() {
+        if (!IS_TOP || IFRAME_SANDBOX_MODE === 'off') return;
+        const processIframe = (iframe) => {
+            if (!iframe || !iframe.hasAttribute || !iframe.hasAttribute('sandbox')) return;
+            if (iframe.__mcFramePatched) return;
+            const sb = String(iframe.getAttribute('sandbox') || '');
+            if (/\ballow-scripts\b/i.test(sb)) return;
+            try {
+                const clonedIframe = iframe.cloneNode(true);
+                if (IFRAME_SANDBOX_MODE === 'strip') clonedIframe.removeAttribute('sandbox');
+                else clonedIframe.setAttribute('sandbox', (sb + ' allow-scripts').trim());
+                clonedIframe.__mcFramePatched = true;
+                if (iframe.parentNode) iframe.parentNode.replaceChild(clonedIframe, iframe);
+            } catch (e) { }
+        };
+
+        const scan = () => {
+            try { document.querySelectorAll('iframe').forEach(processIframe); } catch (e) { }
+        };
+
+        if (document.body) scan();
+        else document.addEventListener('DOMContentLoaded', scan, { once: true });
+
+        try {
+            const observer = new MutationObserver((mutationsList) => {
+                for (const mutation of mutationsList) {
+                    if (mutation.type === 'attributes') {
+                        if (mutation.target && mutation.target.nodeName === 'IFRAME') {
+                            mutation.target.__mcFramePatched = false;
+                            processIframe(mutation.target);
+                        }
+                        continue;
+                    }
+                    if (mutation.type !== 'childList') continue;
+                    mutation.addedNodes.forEach(node => {
+                        if (!node || node.nodeType !== 1) return;
+                        if (node.nodeName === 'IFRAME') processIframe(node);
+                        else if (node.querySelectorAll) {
+                            try { node.querySelectorAll('iframe').forEach(processIframe); } catch (e) { }
+                        }
+                    });
+                }
+            });
+            observer.observe(document.body || document.documentElement, {
+                childList: true, subtree: true, attributes: true, attributeFilter: ['sandbox']
+            });
+        } catch (e) { }
+    }
+
     // ========== 嗅探到视频统一入口 ==========
 
-    function handleVideoFound(url, type) {
-        if (window.self !== window.top) {
+    function handleVideoFound(url, type, href) {
+        if (typeof url !== 'string' || !/^https?:/i.test(url)) return;
+        if (type !== 'mp4' && type !== 'm3u8') type = detectType(url, '');
+        if (!type) return;
+        const ref = href || state.referer || location.href;
+
+        // 子 frame 只转发，不维护自己的链接池（iframe 里没有 UI，存了也看不见）
+        if (!IS_TOP) {
             try {
                 window.top.postMessage({
-                    [_MSG_KEY]: true, url: url, type: type,
-                    referer: state.referer || location.href
+                    __mc: MSG_TAG, report: true,
+                    url: url, referer: ref, frame: location.href
                 }, '*');
             } catch (e) { }
+            return;
         }
-        const key = type + '::' + url.split('?')[0];
-        if (state.sniffedSet.has(key)) return;
-        state.sniffedSet.add(key);
-        state.sniffedUrls.push({ url: url, type: type });
-        console.log('[嗅探]', type + ':', url);
+
+        // 同一视频换了 auth_key/token：复用条目但更新为最新 URL，避免复制过期签名
+        const norm = type + '::' + url.split('?')[0];
+        const hit = state.sniffedUrls.find(x => x.key === norm);
+        if (hit) {
+            if (hit.url === url) return;
+            const old = hit.url;
+            hit.url = url;
+            hit.href = ref;
+            if (state.selectedUrl === old) state.selectedUrl = url;
+            state.listDirty = true;
+            if (state.currentTab === 0) renderTab1(true);
+            else renderStatus();
+            return;
+        }
+
+        state.sniffedUrls.push({ url: url, type: type, key: norm, href: ref });
         appendSniffedItem();
         renderStatus();
     }
 
     // ========== 命令生成 ==========
 
+    const UA_ANDROID = 'Mozilla/5.0 (Linux; Android 14; Pixel 8) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/129.0.0.0 Mobile Safari/537.36';
+
+    const DEFAULT_DL_PATH = '~/test/N_m3u8DL-RE';
+    const DL_PATH_KEY = 'n_m3u8dl_path';
+
+    function getDlPath() {
+        try {
+            let v = typeof GM_getValue === 'function' ? GM_getValue(DL_PATH_KEY, '') : '';
+            if (!v) {
+                try { v = localStorage.getItem(DL_PATH_KEY) || ''; } catch (e) { }
+            }
+            return String(v || '').trim() || DEFAULT_DL_PATH;
+        } catch (e) {
+            return DEFAULT_DL_PATH;
+        }
+    }
+
+    function setDlPath(val) {
+        const v = String(val || '').trim() || DEFAULT_DL_PATH;
+        try {
+            if (typeof GM_setValue === 'function') GM_setValue(DL_PATH_KEY, v);
+            else localStorage.setItem(DL_PATH_KEY, v);
+        } catch (e) { }
+        return v;
+    }
+
+    const DEFAULT_YTDLP_PATH = '~/yt-dlp';
+    const YTDLP_PATH_KEY = 'yt_dlp_path';
+
+    function getYtDlpPath() {
+        try {
+            let v = typeof GM_getValue === 'function' ? GM_getValue(YTDLP_PATH_KEY, '') : '';
+            if (!v) {
+                try { v = localStorage.getItem(YTDLP_PATH_KEY) || ''; } catch (e) { }
+            }
+            return String(v || '').trim() || DEFAULT_YTDLP_PATH;
+        } catch (e) {
+            return DEFAULT_YTDLP_PATH;
+        }
+    }
+
+    function setYtDlpPath(val) {
+        const v = String(val || '').trim() || DEFAULT_YTDLP_PATH;
+        try {
+            if (typeof GM_setValue === 'function') GM_setValue(YTDLP_PATH_KEY, v);
+            else localStorage.setItem(YTDLP_PATH_KEY, v);
+        } catch (e) { }
+        return v;
+    }
+
     function safeName(s) {
-        return String(s || 'clip').replace(/[\\/:*?"<>|]/g, '_');
+        return String(s || 'clip').replace(/\s+/g, '').replace(/[\\/:*?"<>|]/g, '_');
     }
 
     function escapeHtml(s) {
@@ -261,45 +439,63 @@
 
     function buildCommand() {
         if (!state.selectedUrl) return '';
-        const item = state.sniffedUrls.find(function (x) { return x.url === state.selectedUrl; });
-        const type = item ? item.type : 'm3u8';
-        const ref = state.referer || location.href;
-        const baseName = safeName(state.fileName || 'clip');
-        const workDir = state.workDir || DEFAULT_WORK_DIR;
-        const dirPath = workDir.endsWith('\\') ? workDir + baseName : workDir + '\\' + baseName;
+        const item = state.sniffedUrls.find(x => x.url === state.selectedUrl)
+            || state.sniffedUrls.find(x => x.url.split('?')[0] === state.selectedUrl.split('?')[0]);
+        const type = item ? item.type : (detectType(state.selectedUrl, '') || 'm3u8');
+        // Referer 按条目存：来自 iframe 的链接必须带 iframe 页面 URL，否则 403
+        const ref = (item && item.href) || state.referer || location.href;
+        const baseName = safeName(state.fileName || titleName());
 
-        // MP4：整段下载（Windows bat 先建目录再用 curl）
+        // MP4：yt-dlp 按时间段下载，每段一条命令
         if (type === 'mp4') {
-            const parts = [
-                'mkdir "' + dirPath + '"',
-                'curl -L "' + state.selectedUrl + '"',
-                '-H "User-Agent: ' + UA_PC + '"',
-                '-H "Referer: ' + ref + '"',
-                '--connect-timeout 15', '--retry 3', '--retry-delay 2',
-                '-o "' + dirPath + '\\' + baseName + '.mp4"',
-            ];
-            return parts.join('\n');
+            const lines = ['mkdir -p ~/storage/downloads/' + baseName];
+            const segs = state.segments.slice();
+            if (segs.length === 0) segs.push({ start: '', end: '' });
+            segs.forEach(function (seg, i) {
+                const outName = String(i + 1).padStart(2, '0');
+                const parts = [
+                    getYtDlpPath() + ' "' + state.selectedUrl + '"',
+                    '--add-headers "User-Agent: ' + UA_ANDROID + '"',
+                    '--add-headers "Referer: ' + ref + '"',
+                    '--no-playlist',
+                    '--merge-output-format mp4',
+                    '--remux-video mp4',
+                    '--force-keyframes-at-cuts',
+                    '-S vcodec:h264,lang,quality,res,fps,hdr:12,acodec:aac',
+                ];
+                const s = toHMS(seg.start);
+                const e = toHMS(seg.end);
+                if (seg.start && seg.end && s && e) parts.push('--download-sections "*' + s + '-' + e + '"');
+                parts.push('-o ~/storage/downloads/' + baseName + '/' + outName + '.mp4');
+                lines.push('# ===== 第' + (i + 1) + '段 =====');
+                lines.push(parts.join(' '));
+                lines.push('');
+            });
+            return lines.join('\n');
         }
 
-        // M3U8：按时间段拆分，每段一条 N_m3u8DL-RE 命令
-        const lines = [];
+        // M3U8/MPD：按时间段拆分，每段一条命令
+        const lines = ['mkdir -p ~/storage/downloads/' + baseName];
         const segs = state.segments.slice();
         if (segs.length === 0) segs.push({ start: '', end: '' });
         segs.forEach(function (seg, i) {
             const base = [
-                '"' + EXE + '"',
-                '"' + state.selectedUrl + '"',
-                '-H "User-Agent: ' + UA_PC + '"',
+                getDlPath() + ' "' + state.selectedUrl + '"',
+                '-H "User-Agent: ' + UA_ANDROID + '"',
                 '-H "Referer: ' + ref + '"',
                 '--thread-count 8', '--download-retry-count 5',
-                '--log-level info', '--auto-select',
-                '--save-dir "' + dirPath + '"',
+                '--log-level WARN', '--auto-select',
+                '--binary-merge', '--check-segments-count false',
+                '--tmp-dir ~/storage/downloads/' + baseName + '/.tmp',
+                '--save-dir ~/storage/downloads/' + baseName,
             ];
             const s = toHMS(seg.start);
             const e = toHMS(seg.end);
             if (seg.start && seg.end && s && e) base.push('--custom-range "' + s + '-' + e + '"');
-            base.push('--save-name "' + baseName + String(i + 1).padStart(2, '0') + '"');
+            base.push('--save-name "' + String(i + 1).padStart(2, '0') + '"');
+            lines.push('# ===== 第' + (i + 1) + '段 =====');
             lines.push(base.join(' '));
+            lines.push('');
         });
         return lines.join('\n');
     }
@@ -395,6 +591,9 @@
     .${C.fileRow}{padding:4px 8px 8px;}
     .${C.fileInput}{width:100%;padding:6px;background:#0f3460;color:#fff;border:1px solid rgba(255,255,255,0.15);border-radius:3px;font-size:12px;outline:none;box-sizing:border-box;resize:none;min-height:30px;max-height:80px;overflow-y:auto;line-height:1.4;white-space:pre-wrap;word-break:break-all;}
     .${C.fileInput}:focus{border-color:#4caf50;}
+    .${C.cfgRow}{padding:4px 8px 8px;}
+    .${C.cfgInput}{width:100%;box-sizing:border-box;padding:6px;background:#0f3460;color:#fff;border:1px solid rgba(255,255,255,0.15);border-radius:3px;font-size:11px;font-family:monospace;outline:none;}
+    .${C.cfgInput}:focus{border-color:#4caf50;}
     .${C.warn}{text-align:center;padding:16px;color:#ff9800;font-size:11px;}
     .${C.summary}{padding:6px 8px;font-size:11px;border-bottom:1px solid rgba(255,255,255,0.06);line-height:1.7;}
     .${C.summary} .${C.sumLink}{color:#4caf50;font-weight:bold;}
@@ -478,6 +677,14 @@
                     rootEl.classList.toggle(C.hidden);
                     restoreBtnEl.classList.toggle(C.restoreShow);
                 });
+                GM_registerMenuCommand('设置 N_m3u8DL-RE 命令行路径', () => {
+                    const v = prompt('N_m3u8DL-RE 可执行文件路径：', getDlPath());
+                    if (v !== null) {
+                        setDlPath(v);
+                        showToast('已保存: ' + getDlPath());
+                        if (state.currentTab === 2) renderTab3();
+                    }
+                });
             } catch (e) { }
         }
     }
@@ -520,13 +727,19 @@
 
     function renderStatus() {
         if (!statusEl) return;
-        statusEl.textContent = `共 ${state.sniffedUrls.length} 个 | 嗅探中...`;
+        statusEl.textContent = `共 ${state.sniffedUrls.length} 个 | 嗅探中...`
+            + (state.frames.size ? ` | 🪟 ${state.frames.size} 个 iframe` : '');
     }
 
-    function renderTab1() {
+    function renderTab1(force) {
         const items = state.sniffedUrls;
         let ul = contentEl.querySelector('.' + C.list);
-
+        // 条目数变化 / URL 被更新 / 强制 → 全量重建，避免切回 Tab0 时列表停在旧数据
+        if (force || state.listDirty || (ul && ul.children.length !== items.length)) {
+            contentEl.innerHTML = '';
+            ul = null;
+            state.listDirty = false;
+        }
         if (!ul) {
             let html = `
                 <div class="${C.manualRow}">
@@ -537,7 +750,6 @@
             if (items.length === 0) html += `<div class="${C.empty}">等待嗅探视频资源 (m3u8/mp4)...</div>`;
             else html += `<ul class="${C.list}"></ul>`;
             contentEl.innerHTML = html;
-
             if (items.length > 0) {
                 ul = contentEl.querySelector('.' + C.list);
                 items.forEach((item, i) => ul.appendChild(createSnifferItem(item, i)));
@@ -565,7 +777,7 @@
         const url = item.url;
         const type = item.type;
         const rawName = (url.split('/').pop().split('?')[0]) || 'clip';
-        const name = escapeHtml(rawName);
+        const name = escapeHtml(rawName.replace(/\s+/g, ''));
         const isSel = state.selectedUrl && state.selectedUrl.split('?')[0] === url.split('?')[0];
         const li = document.createElement('li');
         li.className = C.item + (isSel ? ' ' + C.itemSel : '');
@@ -590,21 +802,21 @@
         li.addEventListener('click', () => {
             state.selectedUrl = url;
             state.segments = [];
-            if (!state.fileName) state.fileName = safeName(document.title);
             switchTab(1);
         });
         return li;
     }
 
     function appendSniffedItem() {
-        if (state.currentTab !== 0) return;
+        renderStatus();
+        if (!contentEl || state.currentTab !== 0) return;
         const ul = contentEl.querySelector('.' + C.list);
-        if (!ul) { renderTab1(); renderStatus(); return; }
+        // 列表落后不止一条（例如刚从别的 tab 切回来）→ 全量重建
+        if (!ul || ul.children.length !== state.sniffedUrls.length - 1) { renderTab1(true); return; }
         const empty = contentEl.querySelector('.' + C.empty);
         if (empty) empty.remove();
         const last = state.sniffedUrls[state.sniffedUrls.length - 1];
         ul.appendChild(createSnifferItem(last, state.sniffedUrls.length - 1));
-        renderStatus();
     }
 
     function updateAllSelectedClasses() {
@@ -635,7 +847,6 @@
                     handleVideoFound(url.trim(), type);
                     state.selectedUrl = url.trim();
                     state.segments = [];
-                    if (!state.fileName) state.fileName = safeName(document.title);
                     switchTab(1);
                 } else { showToast('无法识别的链接格式'); }
             }
@@ -653,45 +864,29 @@
             contentEl.innerHTML = `<div class="${C.warn}">⚠️ 请先在嗅探 tab 选择一个视频</div>`;
             return;
         }
-
         const type = getSelectedType();
         const typeLabel = type === 'mp4' ? 'MP4' : 'M3U8';
-        const urlName = escapeHtml((state.selectedUrl.split('/').pop().split('?')[0]) || state.selectedUrl);
-        const isM3U8 = type !== 'mp4';
-        if (isM3U8 && state.segments.length === 0) state.segments = [{ start: '', end: '' }];
+        const urlName = escapeHtml((state.selectedUrl.split('/').pop().split('?')[0] || state.selectedUrl).replace(/\s+/g, ''));
+        if (state.segments.length === 0) state.segments = [{ start: '', end: '' }];
 
-        let timeBlock = '';
-        if (isM3U8) {
-            timeBlock = `
+        const timeBlock = `
                 <div class="${C.secTitle}"><span class="${C.secTxt}">── 时间段列表 ──</span><span class="${C.secHint}">HHMMSS 6位·整行留空=整段</span></div>
                 <div id="seg-list"></div>
                 <div class="${C.timeRow}">
                     <button class="${C.btn}" id="add-seg" type="button">➕ 添加时间段</button>
                 </div>
             `;
-        }
 
         contentEl.innerHTML = `
             <div class="${C.picked}">📌 [${typeLabel}] ${urlName}</div>
             ${timeBlock}
-            <div class="${C.secTitle}"><span class="${C.secTxt}">── 下载目录（持久化）──</span></div>
-            <div class="${C.fileRow}">
-                <textarea class="${C.fileInput}" id="work-dir" rows="2" placeholder="${escapeHtml(DEFAULT_WORK_DIR)}">${escapeHtml(state.workDir)}</textarea>
-            </div>
             <div class="${C.secTitle}"><span class="${C.secTxt}">── 文件名 ──</span></div>
             <div class="${C.fileRow}">
-                <textarea class="${C.fileInput}" id="file-name" rows="2" placeholder="保存文件名">${escapeHtml(state.fileName)}</textarea>
+                <textarea class="${C.fileInput}" id="file-name" rows="2" placeholder="保存文件名">${escapeHtml(state.fileName || titleName())}</textarea>
             </div>
         `;
 
-        if (isM3U8) renderSegmentList();
-
-        // WORK_DIR 输入 → 持久化 GM_setValue
-        const wd = contentEl.querySelector('#work-dir');
-        wd.addEventListener('input', () => {
-            state.workDir = wd.value.trim();
-            GM_setValue('m3u8_workdir', state.workDir);
-        });
+        renderSegmentList();
 
         const fn = contentEl.querySelector('#file-name');
         fn.addEventListener('input', () => {
@@ -720,7 +915,7 @@
             hint.className = C.status;
             hint.style.textAlign = 'center';
             hint.style.padding = '8px';
-            hint.textContent = '暂无时间段，将下载整段 (' + safeName(state.fileName || 'clip') + '01)';
+            hint.textContent = '暂无时间段，将下载整段 (' + safeName(state.fileName || titleName()) + '01)';
             box.appendChild(hint);
             return;
         }
@@ -755,25 +950,33 @@
             contentEl.innerHTML = `<div class="${C.warn}">⚠️ 请先在嗅探 tab 选择一个视频</div>`;
             return;
         }
-
         const type = getSelectedType();
-        const typeLabel = type === 'mp4' ? 'MP4 (curl)' : 'M3U8 (N_m3u8DL-RE)';
-        const urlName = escapeHtml((state.selectedUrl.split('/').pop().split('?')[0]) || state.selectedUrl);
         const isM3U8 = type !== 'mp4';
+        const typeLabel = isM3U8 ? 'M3U8 (N_m3u8DL-RE)' : 'MP4 (yt-dlp)';
+        const urlName = escapeHtml((state.selectedUrl.split('/').pop().split('?')[0] || state.selectedUrl).replace(/\s+/g, ''));
         const n = state.segments.length;
-        const timeLine = isM3U8 ? `<div class="${C.sumLine}">⏱ 时间段: ${n || 1} 段</div>` : '';
+        const timeLine = `<div class="${C.sumLine}">⏱ 时间段: ${n || 1} 段</div>`;
+        const pathId = isM3U8 ? 'dl-path' : 'ytdlp-path';
+        const pathLabel = isM3U8 ? 'N_m3u8DL-RE 路径' : 'yt-dlp 路径';
+        const pathHint = isM3U8 ? 'Termux 可执行文件路径' : 'Termux 可执行文件路径，如 ~/yt-dlp';
+        const pathVal = isM3U8 ? getDlPath() : getYtDlpPath();
         const fresh = buildCommand();
-        const cmdCount = fresh.split('\n').filter(l => l.trim()).length;
+        // 只统计真正可执行的下载命令，排除 mkdir 与注释行
+        const cmdCount = fresh.split('\n').filter(l => l.trim() && !l.startsWith('#') && !l.startsWith('mkdir')).length;
 
         contentEl.innerHTML = `
             <div class="${C.summary}">
                 <div class="${C.sumLink}">📌 ${urlName}</div>
                 <div class="${C.sumLine}">🔧 工具: ${typeLabel}</div>
                 ${timeLine}
-                <div class="${C.sumLine}">🧵 命令条数: ${cmdCount}（配套 bat 逐行执行）</div>
-                <div class="${C.sumLine}">📄 文件名: ${escapeHtml(state.fileName || '(未命名)')}</div>
+                <div class="${C.sumLine}">🧵 命令条数: ${cmdCount}</div>
+                <div class="${C.sumLine}">📄 文件名: ${escapeHtml(safeName(state.fileName || titleName()))}</div>
             </div>
-            <div class="${C.prevTitle}">▶ 命令预览（每行一条，可编辑）</div>
+            <div class="${C.secTitle}"><span class="${C.secTxt}">── ${pathLabel} ──</span><span class="${C.secHint}">${pathHint}</span></div>
+            <div class="${C.cfgRow}">
+                <input class="${C.cfgInput}" id="${pathId}" value="${escapeHtml(pathVal)}" spellcheck="false">
+            </div>
+            <div class="${C.prevTitle}">▶ 命令预览（可编辑）</div>
             <textarea class="${C.cmdBox}"></textarea>
             <div class="${C.btnRow}">
                 <button class="${C.btn} ${C.btnPrimary}" id="copy-btn">📋 复制</button>
@@ -787,14 +990,26 @@
 
         tb.addEventListener('input', () => { state.customCommand = tb.value; });
 
+        const pathInput = contentEl.querySelector('#' + pathId);
+        if (pathInput) pathInput.addEventListener('input', () => {
+            if (isM3U8) setDlPath(pathInput.value);
+            else setYtDlpPath(pathInput.value);
+            const fresh = buildCommand();
+            state.customCommand = null;
+            state.lastBuilt = fresh;
+            tb.value = fresh;
+        });
+
         contentEl.querySelector('#copy-btn').addEventListener('click', () => {
-            const txt = state.customCommand || fresh;
+            const txt = tb.value;   // 始终取 textarea 当前内容，不用渲染时的闭包快照
+            if (!txt.trim()) { showToast('命令为空'); return; }
             copyToClipboard(txt).then(ok => showToast(ok ? '已复制到剪贴板' : '复制失败'));
         });
 
         contentEl.querySelector('#download-btn').addEventListener('click', () => {
-            const txt = state.customCommand || fresh;
-            downloadTxt(txt, safeName(state.fileName || 'clip') + '.txt');
+            const txt = tb.value;
+            if (!txt.trim()) { showToast('命令为空'); return; }
+            downloadTxt(txt, safeName(state.fileName || titleName()) + '.txt');
         });
     }
 
@@ -804,30 +1019,25 @@
         if (_initialized) return;   // 防止 interval / observer 重复触发 run
         _initialized = true;
 
-        state.fileName = safeName(document.title);
+        // 不在此固化文件名：document-start 时 document.title 多为空，固化会得到 clip。
+        // 各处统一用 titleName() 实时兜底。
+        state.fileName = '';
+        hookPostMessage();                     // 所有 frame 都注册：顶层收 report，iframe 收 reset
+        if (IS_TOP) initPanel();               // UI 必须先建好，首轮扫描就会立刻产链接
+        setupIframeProcessing();
         startSniffer();
-
-        if (window.self === window.top) {
-            window.addEventListener('message', (ev) => {
-                if (ev.data && ev.data[_MSG_KEY]) {
-                    if (ev.data.referer) state.referer = ev.data.referer;
-                    handleVideoFound(ev.data.url, ev.data.type);
-                }
-            }, true);
-        }
-
-        initPanel();
-        startWatchdog();
+        if (IS_TOP) startWatchdog();
     }
 
     function startWatchdog() {
         setInterval(() => {
             const host = document.getElementById(_hostId);
-            if (!host || !host.isConnected || !shadowRoot) {
-                shadowRoot = null; rootEl = null; contentEl = null;
-                statusEl = null; restoreBtnEl = null;
-                initPanel();
-            }
+            if (host && host.isConnected && shadowRoot && rootEl && rootEl.isConnected) return;
+            // 必须先移除旧 host，否则 initPanel 因 id 已存在直接 return → 永远重建失败
+            if (host) host.remove();
+            shadowRoot = null; rootEl = null; contentEl = null;
+            statusEl = null; restoreBtnEl = null;
+            initPanel();
         }, 2000);
     }
 
@@ -839,14 +1049,19 @@
         return false;
     }
 
+    let _bootObserver = null;
     if (!tryRun()) {
-        const ob = new MutationObserver(() => {
-            if (tryRun()) ob.disconnect();
+        _bootObserver = new MutationObserver(() => {
+            if (tryRun()) {
+                if (_bootObserver) { _bootObserver.disconnect(); _bootObserver = null; }
+                if (_tryRunIntervalId) { clearInterval(_tryRunIntervalId); _tryRunIntervalId = null; }
+            }
         });
-        ob.observe(document.documentElement, { childList: true, subtree: true });
-        // 兜底 interval —— 成功 run 后必须停止，否则永不清理
+        _bootObserver.observe(document.documentElement, { childList: true, subtree: true });
+        // 兜底 interval —— 两条成功路径都要清理 observer 和 interval
         _tryRunIntervalId = setInterval(() => {
             if (tryRun()) {
+                if (_bootObserver) { _bootObserver.disconnect(); _bootObserver = null; }
                 if (_tryRunIntervalId) clearInterval(_tryRunIntervalId);
                 _tryRunIntervalId = null;
             }
