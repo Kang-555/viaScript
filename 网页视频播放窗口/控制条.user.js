@@ -13,6 +13,16 @@
 (function () {
   "use strict";
 
+  // ========== frame 身份判定 ==========
+  // 同源 iframe：脚本实例直接退出，由顶层统一控制（防止双控制条）
+  // 跨域 iframe：顶层 access 不到，本实例转为独立控制器（保留原行为）
+  const isIframeFrame = window.self !== window.top;
+  let sameOriginToTop = false;
+  if (isIframeFrame) {
+    try { window.top.document; sameOriginToTop = true; } catch (e) { }
+  }
+  if (isIframeFrame && sameOriginToTop) return;
+
   // ========== 配置 ==========
   const CONFIG = {
     defaultEnabled: true,
@@ -107,36 +117,65 @@
 
   // ========== 主视频识别 ==========
 
+  // 递归收集当前 document 及其同源 iframe 内的 video（附带相对顶层可视区的坐标偏移）
+  // 跨域 iframe：contentDocument 为 null（或抛 SecurityError），自动跳过
+  function collectVideosInDoc(doc, out, visited, offsetX, offsetY) {
+    if (!doc || visited.has(doc)) return;
+    visited.add(doc);
+    try {
+      doc.querySelectorAll('video').forEach(v => {
+        const r = v.getBoundingClientRect();
+        out.push({
+          el: v,
+          w: r.width,
+          h: r.height,
+          relTop: r.top + offsetY,
+          relBottom: r.bottom + offsetY
+        });
+      });
+    } catch (e) { }
+    try {
+      doc.querySelectorAll('iframe').forEach(ifr => {
+        let idoc = null;
+        try { idoc = ifr.contentDocument; } catch (e) { }
+        if (idoc) {
+          const ir = ifr.getBoundingClientRect();
+          collectVideosInDoc(idoc, out, visited, offsetX + ir.left, offsetY + ir.top);
+        }
+      });
+    } catch (e) { }
+  }
+
   function getMainVideo() {
     const now = Date.now();
     if (now - mainVideoCacheTime < CONFIG.mainVideoCacheTTL && mainVideoCache && mainVideoCache.isConnected) {
       return mainVideoCache;
     }
 
-    const allVideos = Array.from(document.querySelectorAll('video'));
+    const found = [];
+    collectVideosInDoc(document, found, new Set(), 0, 0);
+
     let result = null;
-    if (allVideos.length > 0) {
-      const candidates = allVideos.filter(v => {
+    if (found.length > 0) {
+      const candidates = found.filter(item => {
         // offsetWidth/Height 不触发 reflow，rect 才触发
-        const w = v.offsetWidth, h = v.offsetHeight;
+        const w = item.el.offsetWidth, h = item.el.offsetHeight;
         if (w < CONFIG.minWidth || h < CONFIG.minHeight) return false;
-        if (v.style.visibility === 'hidden') return false;
-        const rect = v.getBoundingClientRect();
-        if (!(rect.width > 0 && rect.height > 0)) return false;
-        // 必须在可视区内（或至少部分可见）
-        if (rect.bottom <= 0 || rect.top >= window.innerHeight) return false;
+        if (item.el.style.visibility === 'hidden') return false;
+        if (!(item.w > 0 && item.h > 0)) return false;
+        // 用叠加 iframe 偏移后的顶层坐标判断可视性
+        if (item.relBottom <= 0 || item.relTop >= window.innerHeight) return false;
         return true;
       });
 
       if (candidates.length === 1) {
-        result = candidates[0];
+        result = candidates[0].el;
       } else if (candidates.length > 1) {
         // 多候选 → 选实际显示面积最大的（含缩放）
         let best = null, bestArea = 0;
-        for (const v of candidates) {
-          const r = v.getBoundingClientRect();
-          const area = r.width * r.height;
-          if (area > bestArea) { bestArea = area; best = v; }
+        for (const item of candidates) {
+          const area = item.w * item.h;
+          if (area > bestArea) { bestArea = area; best = item.el; }
         }
         result = best;
       }
@@ -159,7 +198,7 @@
           videoHandlers[key] = null;
         }
       }
-    } catch (e) {}
+    } catch (e) { }
     currentVideo = null;
   }
 
@@ -170,8 +209,8 @@
     // 先清旧的
     unbindVideoEvents();
 
-    videoHandlers.play    = () => { startForwardHoldIfActive(); };
-    videoHandlers.pause   = () => { stopForwardHold(); };
+    videoHandlers.play = () => { startForwardHoldIfActive(); };
+    videoHandlers.pause = () => { stopForwardHold(); };
     videoHandlers.timeupdate = () => { updateTimeDisplay(); };
     videoHandlers.loadedmetadata = () => { updateTimeDisplay(); };
     videoHandlers.ratechange = () => { updateTimeDisplay(); };
@@ -256,7 +295,7 @@
     try {
       const dur = isFinite(vid.duration) ? vid.duration : NaN;
       vid.currentTime = Math.max(0, Math.min(vid.currentTime + sec, isFinite(dur) ? dur : vid.currentTime + sec));
-    } catch (e) {}
+    } catch (e) { }
   }
 
   function autoHideWhenNoVideo() {
@@ -432,7 +471,7 @@
     playPauseBtn.onclick = () => {
       const vid = getMainVideo();
       if (!vid) return;
-      if (vid.paused) vid.play().catch(() => {});
+      if (vid.paused) vid.play().catch(() => { });
       else vid.pause();
     };
 
@@ -539,10 +578,10 @@
     };
 
     // 全局拖动监听器（只绑一次，引用持久化）
-    if (!docMousemoveHandler)  docMousemoveHandler  = (e) => { if (isDragging) updateDragUI(e.clientX); };
-    if (!docTouchmoveHandler)  docTouchmoveHandler  = (e) => { if (isDragging && e.touches && e.touches[0]) updateDragUI(e.touches[0].clientX); };
-    if (!docMouseupHandler)    docMouseupHandler    = () => { if (isDragging) { isDragging = false; seekToDrag(); } };
-    if (!docTouchendHandler)   docTouchendHandler   = () => { if (isDragging) { isDragging = false; seekToDrag(); } };
+    if (!docMousemoveHandler) docMousemoveHandler = (e) => { if (isDragging) updateDragUI(e.clientX); };
+    if (!docTouchmoveHandler) docTouchmoveHandler = (e) => { if (isDragging && e.touches && e.touches[0]) updateDragUI(e.touches[0].clientX); };
+    if (!docMouseupHandler) docMouseupHandler = () => { if (isDragging) { isDragging = false; seekToDrag(); } };
+    if (!docTouchendHandler) docTouchendHandler = () => { if (isDragging) { isDragging = false; seekToDrag(); } };
 
     document.addEventListener('mousemove', docMousemoveHandler);
     document.addEventListener('touchmove', docTouchmoveHandler, { passive: true });
@@ -658,7 +697,7 @@
     forwardHoldActive = false;
     unbindVideoEvents();
     if (controllerObserver) { controllerObserver.disconnect(); controllerObserver = null; }
-    if (videoObserver)     { videoObserver.disconnect();     videoObserver      = null; }
+    if (videoObserver) { videoObserver.disconnect(); videoObserver = null; }
     if (controller && controller.parentNode) controller.parentNode.removeChild(controller);
     controller = null;
     forwardButton = null;
@@ -690,7 +729,7 @@
 
   const origPushState = history.pushState;
   const origReplaceState = history.replaceState;
-  history.pushState   = function (...args) { origPushState.apply(this, args);   resetForSPA(); };
+  history.pushState = function (...args) { origPushState.apply(this, args); resetForSPA(); };
   history.replaceState = function (...args) { origReplaceState.apply(this, args); resetForSPA(); };
 
   // ========== 主视频变化检测（MutationObserver + 防抖）==========
@@ -728,6 +767,10 @@
   // 兜底：body 晚于 init 才出现的情况
   setTimeout(startVideoObserver, 1000);
   setTimeout(startVideoObserver, 3000);
+
+  // 兜底：同源 iframe 文档内部的 video 变动不会触发顶层 MutationObserver，
+  // 用低频轮询补上 iframe 内视频发现（getMainVideo 有 300ms 缓存，开销可忽略）
+  setInterval(debouncedVideoCheck, 2000);
 
   // ========== 小工具 ==========
 
