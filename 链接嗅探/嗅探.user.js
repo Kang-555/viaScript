@@ -1,8 +1,8 @@
 // ==UserScript==
-// @name         N_m3u8DL-RE多时间段安卓
+// @name         链接嗅探器
 // @namespace    http://tampermonkey.net/
 // @version      1.0
-// @description  多时间段批量安卓下载，配合termux文件
+// @description  深度嗅探 m3u8/mp4/mpd/flv 等媒体链接；跨 iframe 汇总 + 未注入 iframe 一键新标签打开 + 按视频身份归并清晰度/CDN 变体，支持多时间段裁剪 + 一键复制 N_m3u8DL-RE / yt-dlp 命令
 // @match        *://*/*
 // @grant        GM_setClipboard
 // @grant        GM_registerMenuCommand
@@ -160,8 +160,11 @@
         }
 
         // 4. DOM 遍历 + MutationObserver（加 debounce 避免 SPA 高频变动卡顿）
-        const scanDOMNow = () => {
-            document.querySelectorAll('video, source').forEach(el => {
+        //    递归扫描同源 iframe 内的 video/source（跨域 iframe 的 contentDocument 为 null 自动跳过）
+        const scanMediaInDoc = (doc, scannedDocs) => {
+            if (!doc || !doc.querySelectorAll || scannedDocs.has(doc)) return;
+            scannedDocs.add(doc);
+            doc.querySelectorAll('video, source').forEach(el => {
                 let src = el.getAttribute('src') || el.currentSrc || '';
                 if (!src || src.startsWith('blob:')) return;
                 let type = detectType(src, '');
@@ -172,7 +175,15 @@
                     if (type) handleVideoFound(src, type);
                 }
             });
+            try {
+                doc.querySelectorAll('iframe').forEach(iframe => {
+                    let idoc = null;
+                    try { idoc = iframe.contentDocument; } catch (e) { }
+                    if (idoc) scanMediaInDoc(idoc, scannedDocs);
+                });
+            } catch (e) { }
         };
+        const scanDOMNow = () => scanMediaInDoc(document, new Set());
         let scanTimer = null;
         const scanDOM = () => {
             if (scanTimer) clearTimeout(scanTimer);
@@ -218,6 +229,48 @@
                 if (type) handleVideoFound(ev.data, type);
             }
         }, true);
+    }
+
+    /**
+     * 处理 iframe：删除 sandbox 属性
+     * 否则沙箱 iframe 内无法注入嗅探脚本，也拿不到 contentDocument（对应 cat-catch issues #576 方案）
+     */
+    function setupIframeProcessing() {
+        const processIframe = (iframe) => {
+            if (iframe && iframe.hasAttribute && iframe.hasAttribute('sandbox')) {
+                try {
+                    const clonedIframe = iframe.cloneNode(true);
+                    clonedIframe.removeAttribute('sandbox');
+                    if (iframe.parentNode) {
+                        iframe.parentNode.replaceChild(clonedIframe, iframe);
+                    }
+                } catch (e) { }
+            }
+        };
+
+        const scan = () => {
+            try { document.querySelectorAll('iframe').forEach(processIframe); } catch (e) { }
+        };
+
+        if (document.body) scan();
+        else document.addEventListener('DOMContentLoaded', scan, { once: true });
+
+        try {
+            const observer = new MutationObserver((mutationsList) => {
+                for (const mutation of mutationsList) {
+                    if (mutation.type === 'childList') {
+                        mutation.addedNodes.forEach(node => {
+                            if (!node || node.nodeType !== 1) return;
+                            if (node.nodeName === 'IFRAME') processIframe(node);
+                            else if (node.querySelectorAll) {
+                                try { node.querySelectorAll('iframe').forEach(processIframe); } catch (e) { }
+                            }
+                        });
+                    }
+                }
+            });
+            observer.observe(document.body || document.documentElement, { childList: true, subtree: true });
+        } catch (e) { }
     }
 
     // ========== 嗅探到视频统一入口 ==========
@@ -326,11 +379,14 @@
                     '--add-headers "Referer: ' + ref + '"',
                     '--no-playlist',
                     '--merge-output-format mp4',
+                    '--remux-video mp4',
+                    '--force-keyframes-at-cuts',
+                    '-S vcodec:h264,lang,quality,res,fps,hdr:12,acodec:aac',
                 ];
                 const s = toHMS(seg.start);
                 const e = toHMS(seg.end);
                 if (seg.start && seg.end && s && e) parts.push('--download-sections "*' + s + '-' + e + '"');
-                parts.push('-o ~/storage/downloads/' + baseName + '/' + outName + '.%(ext)s');
+                parts.push('-o ~/storage/downloads/' + baseName + '/' + outName + '.mp4');
                 lines.push('# ===== 第' + (i + 1) + '段 =====');
                 lines.push(parts.join(' '));
                 lines.push('');
@@ -875,6 +931,7 @@
         _initialized = true;
 
         state.fileName = safeName(document.title);
+        setupIframeProcessing();
         startSniffer();
 
         if (window.self === window.top) {
