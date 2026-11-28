@@ -1,8 +1,8 @@
 // ==UserScript==
 // @name         M3U8 链接捕获器（增强版）
 // @namespace    local.m3u8.capture
-// @version      2.5
-// @description  深度嗅探 m3u8/mp4/mpd/flv 等媒体链接；跨 iframe 汇总 + 未注入 iframe 一键新标签打开 + 按视频身份归并清晰度/CDN 变体，支持多时间段裁剪 + 一键复制 N_m3u8DL-RE / yt-dlp 命令
+// @version      2.6
+// @description  深度嗅探 m3u8/mp4/mpd/flv 等媒体链接；自动解除 iframe sandbox 脚本限制 + 跨 iframe 汇总 + 未注入 iframe 一键新标签打开 + 按视频身份归并清晰度/CDN 变体，支持多时间段裁剪 + 一键复制 N_m3u8DL-RE / yt-dlp 命令
 // @author       WorkBuddy
 // @match        *://*/*
 // @run-at       document-start
@@ -14,6 +14,11 @@
 /**
  * 嗅探增强来源：cat-catch 2.7.4 search.js + Function.prototype.toString 双层伪装
  * 命令模板：m3u8/mpd → N_m3u8DL-RE（二进制合并 + 时间段裁剪）；mp4 等直链 → yt-dlp（download-sections）
+ *
+ * frame 注入说明：标准用户脚本元数据没有 @allFrames；TM/VM 默认注入所有 frame，只需别写 @noframes。
+ * 通配 @match 会按每个 frame 的 URL 单独匹配，跨域 iframe 也能进；但 about:blank / srcdoc / blob: 不匹配。
+ * Via 安卓受 WebView 限制不向 iframe 注入脚本（官方 issue #1146），加任何元数据都无效，
+ * 这类宿主用面板「↗ 新标签打开」让 iframe 以顶层页面运行；Via iOS 需确认「inject to all frame」开关已开。
  */
 
 (function () {
@@ -46,8 +51,15 @@
         expanded: new Set(), // 已展开变体的组 key
         frames: new Set(),  // 已上报的子 frame URL（用于确认脚本是否注入 iframe）
         frameLinks: 0,      // 由 iframe 转发汇总来的链接数
-        iframes: new Map()  // 页面里发现的 iframe 绝对地址（顶层 UI 可一键新标签打开）
+        iframes: new Map(), // 页面里发现的 iframe 绝对地址（顶层 UI 可一键新标签打开）
+        framePatched: 0     // 已解除 sandbox 脚本限制的 iframe 数
     };
+
+    // 参考 cat-catch 2.7.4 catch.js setupIframeProcessing：
+    // sandbox 不含 allow-scripts 时，iframe 内所有脚本（含用户脚本）都不执行，嗅探必然失效。
+    // 'allow-scripts' = 只补脚本权限，保留站点其它限制（推荐）；'strip' = cat-catch 原版全删；'off' = 不处理
+    const IFRAME_SANDBOX_MODE = 'allow-scripts';
+    let rescanDOM = function () { }; // startDOMScan 赋值，供 hookHistory / UI 复用
 
     // 跨 frame 汇总协议：各 frame 各自执行一份脚本，tag 必须是固定常量，随机值无法对齐
     const MSG_TAG = '__m3u8capture_frame_v1';
@@ -735,6 +747,27 @@
         } catch (e) { }
     }
 
+    // 解除 iframe 的 sandbox 脚本限制：clone + replace 会触发重新加载，宿主才有机会注入脚本
+    function processIframe(el) {
+        if (!IS_TOP || IFRAME_SANDBOX_MODE === 'off') return;
+        if (!el || el.nodeName !== 'IFRAME' || !el.hasAttribute) return;
+        if (el.__mcFramePatched) return;
+        el.__mcFramePatched = true;
+        if (!el.hasAttribute('sandbox')) return;
+        const val = String(el.getAttribute('sandbox') || '');
+        if (/\ballow-scripts\b/i.test(val)) return;   // 已允许脚本，无需动它
+        try {
+            const clone = el.cloneNode(true);
+            if (IFRAME_SANDBOX_MODE === 'strip') clone.removeAttribute('sandbox');
+            else clone.setAttribute('sandbox', (val.trim() + ' allow-scripts').trim());
+            clone.__mcFramePatched = true;
+            if (el.parentNode) {
+                el.parentNode.replaceChild(clone, el);
+                state.framePatched++;
+            }
+        } catch (e) { }
+    }
+
     // 解析 iframe 的真实绝对地址：相对路径 / 协议相对 / srcdoc / about:blank
     function frameAbsUrl(el) {
         // srcdoc 的 URL 继承父页面，列出来没有意义
@@ -754,7 +787,10 @@
     function scanIframes() {
         if (!IS_TOP || typeof document === 'undefined' || !document.querySelectorAll) return;
         let added = 0;
+        const before = state.framePatched;
         try {
+            // 先解除 sandbox（会替换节点），再重新取列表收集地址
+            document.querySelectorAll('iframe').forEach(processIframe);
             document.querySelectorAll('iframe').forEach(function (el) {
                 const url = frameAbsUrl(el);
                 if (!url || state.iframes.has(url)) return;
@@ -764,7 +800,7 @@
                 if (ext) addMedia(url, ext, 'iframeSrc');
             });
         } catch (e) { }
-        if (added) render();
+        if (added || state.framePatched > before) render();
     }
 
     // 宿主不给 iframe 注入脚本时，让用户一键把该 frame 作为顶层页面打开
@@ -806,14 +842,16 @@
                 }
             });
         };
+        rescanDOM = scanNow;
         scanNow();
         try {
-            const mo = new MutationObserver(function () {
-                scanNow();
-            });
-            if (document.body) mo.observe(document.body, { childList: true, subtree: true, attributes: true, attributeFilter: ['src'] });
+            const mo = new MutationObserver(function () { scanNow(); });
+            // document-start 就挂 documentElement，才能赶上最早插入的 iframe
+            const opts = { childList: true, subtree: true, attributes: true, attributeFilter: ['src', 'sandbox'] };
+            const root = document.documentElement || document.body;
+            if (root) mo.observe(root, opts);
             else document.addEventListener('DOMContentLoaded', function () {
-                if (document.body) mo.observe(document.body, { childList: true, subtree: true, attributes: true, attributeFilter: ['src'] });
+                if (document.documentElement) mo.observe(document.documentElement, opts);
             }, { once: true });
         } catch (e) { }
     }
@@ -825,7 +863,7 @@
                 history[type] = function () {
                     const rv = orig.apply(this, arguments);
                     state.referer = location.href;
-                    scanNow && scanNow();
+                    rescanDOM();
                     window.dispatchEvent(new Event(type));
                     return rv;
                 };
@@ -1080,11 +1118,12 @@
         box.style.cssText = 'margin-bottom:8px;padding:8px;background:#f0f9ff;border:1px solid #bae6fd;border-radius:6px;max-height:190px;overflow:auto';
         const title = document.createElement('div');
         title.style.cssText = 'font-weight:600;color:#075985;margin-bottom:4px;font-size:11px';
-        title.textContent = '🪟 页面里的 iframe（' + state.iframes.size + '）';
+        title.textContent = '🪟 页面里的 iframe（' + state.iframes.size + '）'
+            + (state.framePatched ? ' · 🔓 已解除 ' + state.framePatched + ' 个 sandbox 限制' : '');
         box.appendChild(title);
         const hint = document.createElement('div');
         hint.style.cssText = 'font-size:10px;color:#0369a1;margin-bottom:6px;line-height:1.4';
-        hint.textContent = '⚠️ = 脚本没进这个 frame（宿主限制）。点「↗ 新标签打开」→ 脚本以顶层身份注入，在新页面的 📺 面板里生成命令。';
+        hint.textContent = '已自动为 sandbox iframe 补 allow-scripts。⚠️ 仍表示宿主不按 frame 注入脚本；点「↗ 新标签打开」→ 脚本以顶层身份注入，在新页面 📺 面板里生成命令。';
         box.appendChild(hint);
         const btnCss = 'border:1px solid #7dd3fc;background:#fff;color:#075985;border-radius:4px;cursor:pointer;padding:2px 8px;font:11px sans-serif';
         // 疑似播放器的排前面，免得被广告 iframe 淹没

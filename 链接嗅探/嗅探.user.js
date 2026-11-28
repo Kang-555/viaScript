@@ -941,10 +941,10 @@
                     handleVideoFound(ev.data.url, ev.data.type);
                 }
             }, true);
-        }
 
-        initPanel();
-        startWatchdog();
+            initPanel();
+            startWatchdog();
+        }
     }
 
     function startWatchdog() {
@@ -968,7 +968,10 @@
 
     if (!tryRun()) {
         const ob = new MutationObserver(() => {
-            if (tryRun()) ob.disconnect();
+            if (tryRun()) {
+                ob.disconnect();
+                if (_tryRunIntervalId) { clearInterval(_tryRunIntervalId); _tryRunIntervalId = null; }
+            }
         });
         ob.observe(document.documentElement, { childList: true, subtree: true });
         // 兜底 interval —— 成功 run 后必须停止，否则永不清理（原代码漏掉清理）
