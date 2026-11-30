@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         链接嗅探器
 // @namespace    http://tampermonkey.net/
-// @version      1.2
+// @version      1.3
 // @description  深度嗅探 m3u8/mp4 直链；跨 iframe 汇总 + Shadow DOM 面板 + 多时间段裁剪，一键复制 N_m3u8DL-RE / yt-dlp 命令
 // @match        *://*/*
 // @grant        GM_setClipboard
@@ -435,6 +435,23 @@
         str = String(str || '').replace(/\D/g, '').padStart(6, '0');
         if (str.length !== 6) return null;
         return str.substring(0, 2) + ':' + str.substring(2, 4) + ':' + str.substring(4, 6);
+    }
+
+    /** 输入 6 位纯数字 HHMMSS，加/减分钟数，返回 6 位纯数字字符串；溢出或非法返回空 */
+    function addMinutes(time6, deltaMin) {
+        const t = String(time6 || '').replace(/\D/g, '');
+        if (t.length !== 6) return '';
+        const h = parseInt(t.slice(0, 2), 10);
+        const m = parseInt(t.slice(2, 4), 10);
+        const s = parseInt(t.slice(4, 6), 10);
+        let total = h * 3600 + m * 60 + s + deltaMin * 60;
+        if (total < 0) return '';
+        const maxSec = 24 * 3600 - 1;   // 不跨天
+        if (total > maxSec) total = maxSec;
+        const hh = Math.floor(total / 3600);
+        const mm = Math.floor((total % 3600) / 60);
+        const ss = total % 60;
+        return String(hh).padStart(2, '0') + String(mm).padStart(2, '0') + String(ss).padStart(2, '0');
     }
 
     function buildCommand() {
@@ -927,16 +944,57 @@
                 <input class="${C.timeInput}" inputmode="numeric" maxlength="6" placeholder="起始" value="${escapeHtml(seg.start)}">
                 <span class="${C.timeSep}">—</span>
                 <input class="${C.timeInput}" inputmode="numeric" maxlength="6" placeholder="结束" value="${escapeHtml(seg.end)}">
+                <button class="${C.itemCopy}" type="button" title="上移">↑</button>
+                <button class="${C.itemCopy}" type="button" title="下移">↓</button>
                 <button class="${C.itemCopy}" type="button" title="删除">✕</button>
             `;
-            row.querySelectorAll('input').forEach((inp, k) => {
-                inp.addEventListener('input', () => {
-                    inp.value = inp.value.replace(/\D/g, '').slice(0, 6);
-                    if (k === 0) state.segments[i].start = inp.value;
-                    else state.segments[i].end = inp.value;
-                });
+            const inputs = row.querySelectorAll('input');
+            const startInp = inputs[0];
+            const endInp = inputs[1];
+
+            startInp.addEventListener('input', () => {
+                startInp.value = startInp.value.replace(/\D/g, '').slice(0, 6);
+                state.segments[i].start = startInp.value;
+                // 起始填完 & 结束为空 → 自动 +10min
+                if (startInp.value.length === 6 && !endInp.value) {
+                    const autoEnd = addMinutes(startInp.value, 10);
+                    if (autoEnd) {
+                        state.segments[i].end = autoEnd;
+                        endInp.value = autoEnd;
+                    }
+                }
             });
-            row.querySelector('button').addEventListener('click', () => {
+
+            endInp.addEventListener('input', () => {
+                endInp.value = endInp.value.replace(/\D/g, '').slice(0, 6);
+                state.segments[i].end = endInp.value;
+                // 结束填完 & 起始为空 → 自动 -10min
+                if (endInp.value.length === 6 && !startInp.value) {
+                    const autoStart = addMinutes(endInp.value, -10);
+                    if (autoStart) {
+                        state.segments[i].start = autoStart;
+                        startInp.value = autoStart;
+                    }
+                }
+            });
+
+            // 三个按钮按顺序: ↑ [0]  ↓ [1]  ✕ [2]
+            const btns = row.querySelectorAll('button');
+            btns[0].addEventListener('click', () => {
+                if (i === 0) return;
+                const tmp = state.segments[i - 1];
+                state.segments[i - 1] = state.segments[i];
+                state.segments[i] = tmp;
+                renderSegmentList();
+            });
+            btns[1].addEventListener('click', () => {
+                if (i >= state.segments.length - 1) return;
+                const tmp = state.segments[i + 1];
+                state.segments[i + 1] = state.segments[i];
+                state.segments[i] = tmp;
+                renderSegmentList();
+            });
+            btns[2].addEventListener('click', () => {
                 state.segments.splice(i, 1);
                 if (state.segments.length === 0) state.segments = [{ start: '', end: '' }];
                 renderSegmentList();
