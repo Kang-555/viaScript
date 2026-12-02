@@ -1,0 +1,3 @@
+-keepattributes *Annotation*
+-keep class com.ts2mp4.converter.model.** { *; }
+-keep class kotlinx.serialization.** { *; }

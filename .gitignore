@@ -1,1 +1,43 @@
+# ===== 第三方参考源码（体积大，仅本地留存）=====
 样本/
+
+# ===== tstomp4/ts-to-mp4-android：忽略产物与工具链，源代码保留跟踪 =====
+tstomp4/ts-to-mp4-android/.tools/
+tstomp4/ts-to-mp4-android/.ffmpeg-build/
+tstomp4/ts-to-mp4-android/.gradle/
+tstomp4/ts-to-mp4-android/.idea/
+tstomp4/ts-to-mp4-android/.cxx/
+tstomp4/ts-to-mp4-android/local.properties
+tstomp4/ts-to-mp4-android/build/
+tstomp4/ts-to-mp4-android/**/build/
+tstomp4/ts-to-mp4-android/**/.cxx/
+# FFmpeg 交叉编译产物，可由 scripts/build-ffmpeg*.sh 重建
+tstomp4/ts-to-mp4-android/media-core/src/main/cpp/ffmpeg/*/lib/
+tstomp4/ts-to-mp4-android/media-core/src/main/cpp/ffmpeg/*/include/
+
+# ===== 构建产物与签名材料 =====
+*.apk
+*.aab
+*.jks
+*.keystore
+*.iml
+
+
+# ===== 依赖与缓存 =====
+node_modules/
+dist/
+.gradle/
+.cache/
+
+# ===== 日志与临时文件 =====
+*.log
+*.tmp
+*.bak
+*.swp
+.DS_Store
+Thumbs.db
+desktop.ini
+
+# ===== 编辑器 =====
+.vscode/
+.idea/

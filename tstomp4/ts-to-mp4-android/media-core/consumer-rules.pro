@@ -1,0 +1,1 @@
+-keep class com.ts2mp4.mediacore.NativeMediaCore { *; }

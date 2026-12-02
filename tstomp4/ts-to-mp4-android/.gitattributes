@@ -1,0 +1,7 @@
+# 统一行尾，防止 Windows 下 core.autocrlf 把 shell 脚本转成 CRLF
+* text=auto
+
+*.sh    text eol=lf
+gradlew text eol=lf
+*.bat   text eol=crlf
+*.ps1   text eol=crlf
